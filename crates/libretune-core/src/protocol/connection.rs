@@ -1609,6 +1609,26 @@ impl Connection {
                 }
             }
             RuntimeFetch::OCH(cmd) => {
+                if self.use_modern_protocol && self.ecu_type == EcuType::RusEFI && cmd == "O%2o%2c"
+                {
+                    if let Some(settings) = &self.protocol_settings {
+                        if settings.blocking_factor > 0
+                            && settings.blocking_factor < settings.och_block_size
+                        {
+                            let size = u16::try_from(settings.och_block_size).map_err(|_| {
+                                ProtocolError::ProtocolError(
+                                    "OCH block exceeds the 16-bit address range".into(),
+                                )
+                            })?;
+                            return self.read_och_in_chunks(
+                                &cmd,
+                                size,
+                                settings.blocking_factor as u16,
+                            );
+                        }
+                    }
+                }
+
                 // OCH: expect block response of och_block_size; send command accordingly
                 let cmd_bytes = if cmd.contains('%') {
                     // If format string provided (e.g. "O%2o%2c"), build command with proper values
@@ -1678,6 +1698,27 @@ impl Connection {
                 }
             }
         }
+    }
+
+    fn read_och_in_chunks(
+        &mut self,
+        command: &str,
+        size: u16,
+        blocking_factor: u16,
+    ) -> Result<Vec<u8>, ProtocolError> {
+        let mut data = Vec::with_capacity(usize::from(size));
+        let mut offset = 0;
+        while offset < size {
+            let count = (size - offset).min(blocking_factor);
+            let request = self
+                .command_builder
+                .build_och_read(command, offset, count)?;
+            let response = self.send_packet(Packet::new(request))?;
+            let chunk = strip_status_byte(&response.payload, usize::from(count), "OCH")?;
+            data.extend_from_slice(&chunk);
+            offset += count;
+        }
+        Ok(data)
     }
 
     /// Get page identifier for a page index (used in protocol commands)
@@ -4117,6 +4158,89 @@ mod tests {
                 "a reconnect must start with a clean cancel flag"
             );
         }
+    }
+
+    #[test]
+    fn rusefi_och_respects_ini_blocking_factor() {
+        #[derive(Default)]
+        struct OchEcu {
+            reply: VecDeque<u8>,
+        }
+
+        impl Write for OchEcu {
+            fn write(&mut self, request: &[u8]) -> std::io::Result<usize> {
+                let packet =
+                    Packet::from_bytes_ordered(request, EnvelopeOrder::BigEndian, false).unwrap();
+                let (count, value) = match packet.payload.as_slice() {
+                    [b'O', 0x00, 0x00, 0x00, 0x04] => (1024, 0x12),
+                    [b'O', 0x00, 0x04, 0x20, 0x03] => (800, 0x34),
+                    other => panic!("unexpected OCH request: {other:02x?}"),
+                };
+                assert!(self.reply.is_empty());
+                let mut payload = vec![value; count + 1];
+                payload[0] = 0;
+                self.reply = Packet::new(payload)
+                    .to_bytes_ordered(EnvelopeOrder::BigEndian)
+                    .into();
+                Ok(request.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl Read for OchEcu {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.reply.read(buf)
+            }
+        }
+
+        impl CommunicationChannel for OchEcu {
+            fn set_timeout(&mut self, _: Duration) -> std::io::Result<()> {
+                Ok(())
+            }
+
+            fn clear_input_buffer(&mut self) -> std::io::Result<()> {
+                self.reply.clear();
+                Ok(())
+            }
+
+            fn clear_output_buffer(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+
+            fn try_clone(&self) -> std::io::Result<Box<dyn CommunicationChannel>> {
+                Err(std::io::Error::other("mock"))
+            }
+
+            fn bytes_to_read(&mut self) -> std::io::Result<u32> {
+                Ok(self.reply.len() as u32)
+            }
+        }
+
+        let mut conn = Connection::new(ConnectionConfig {
+            runtime_packet_mode: RuntimePacketMode::ForceOCH,
+            ..ConnectionConfig::default()
+        });
+        conn.set_protocol(
+            ProtocolSettings {
+                och_get_command: Some("O%2o%2c".into()),
+                och_block_size: 1824,
+                blocking_factor: 1024,
+                ..ProtocolSettings::default()
+            },
+            Endianness::Little,
+        );
+        conn.set_ecu_type(EcuType::RusEFI);
+        conn.use_modern_protocol = true;
+        conn.envelope_order = EnvelopeOrder::BigEndian;
+        conn.channel = Some(Box::new(OchEcu::default()));
+
+        let data = conn.get_realtime_data().expect("read both OCH chunks");
+        assert_eq!(data.len(), 1824);
+        assert_eq!(data[..1024], [0x12; 1024]);
+        assert_eq!(data[1024..], [0x34; 800]);
     }
 
     /// Answers a write with the 2-byte length header only, and only after

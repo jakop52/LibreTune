@@ -69,7 +69,16 @@ impl CommandBuilder {
     /// Build an OCH (Output Channel) command from format string
     /// e.g., "O%2o%2c" with offset=0, count=ochBlockSize
     pub fn build_och_command(&self, format: &str, count: u16) -> Result<Vec<u8>, ProtocolError> {
-        self.build_command(format, 0, 0, count, &[])
+        self.build_och_read(format, 0, count)
+    }
+
+    pub(crate) fn build_och_read(
+        &self,
+        format: &str,
+        offset: u16,
+        count: u16,
+    ) -> Result<Vec<u8>, ProtocolError> {
+        self.build_command(format, 0, offset, count, &[])
     }
 
     /// Generic command builder that parses format string and substitutes values
